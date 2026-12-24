@@ -1,0 +1,5 @@
+Shizuku-API 13.1.5 (dev.rikka.shizuku:api, :provider, :aidl, :shared)
+AAR oficiales descargados de Maven Central, sin modificar.
+Licencia Apache-2.0. Proyecto: https://github.com/RikkaApps/Shizuku-API
+
+androidx.annotation:annotation 1.3.0 (jar de Google Maven), Apache-2.0.

@@ -1,0 +1,21 @@
+[package]
+name = "logitfiles"
+version = "1.1.0"
+edition = "2021"
+
+[lib]
+name = "logitfiles_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

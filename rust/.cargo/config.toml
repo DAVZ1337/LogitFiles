@@ -1,0 +1,3 @@
+# Ajusta la ruta del linker a tu NDK (aarch64-linux-android29-clang).
+[target.aarch64-linux-android]
+# linker = "/ruta/a/tu/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"

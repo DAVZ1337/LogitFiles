@@ -1,0 +1,6 @@
+signing/
+build/
+backups/
+rust/target/
+*.keystore
+*.apk
