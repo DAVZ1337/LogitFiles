@@ -1,14 +1,19 @@
 #!/bin/bash
 # Compila LogitFiles.apk en local (arm64) sin Gradle: Rust + javac + aapt2 + d8.
 set -e
-export JAVA_HOME=$HOME/workspace/tools/jdk-17.0.21.1+2
+# Rutas: se pueden cambiar con variables de entorno.
+ROOT=$(cd "$(dirname "$0")" && pwd)
+export JAVA_HOME=${JAVA_HOME:-$HOME/workspace/tools/jdk-17.0.21.1+2}
 export PATH=$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH
-BT=$HOME/workspace/android-sdk/build-tools/35.0.0
-AJAR=$HOME/workspace/android-sdk/platforms/android-35/android.jar
-NDK=$HOME/workspace/tools/android-ndk-r27c
-ROOT=$HOME/workspace/logitfiles
+ANDROID_SDK=${ANDROID_SDK:-$HOME/workspace/android-sdk}
+NDK=${NDK:-$HOME/workspace/tools/android-ndk-r27c}
+BT=$ANDROID_SDK/build-tools/35.0.0
+AJAR=$ANDROID_SDK/platforms/android-35/android.jar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang}
 OUT=$ROOT/build
-mkdir -p "$ROOT/signing" "$HOME/workspace/your_files"
+: "${LOGITFILES_STOREPASS:?Exporta la contraseña de tu clave de firma}"
+export LOGITFILES_STOREPASS
+mkdir -p "$ROOT/signing"
 
 # 1) Núcleo Rust para Android arm64
 cd "$ROOT/rust"
@@ -19,7 +24,7 @@ SO=target/aarch64-linux-android/release/liblogitfiles_core.so
 # 2) Clave de firma propia (se genera una vez y se reutiliza siempre)
 if [ ! -f "$ROOT/signing/logitfiles.keystore" ]; then
   keytool -genkeypair -keystore "$ROOT/signing/logitfiles.keystore" \
-    -storepass "$LOGITFILES_STOREPASS" -keypass "$LOGITFILES_STOREPASS" \
+    -storepass:env LOGITFILES_STOREPASS -keypass:env LOGITFILES_STOREPASS \
     -alias logitfiles -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=LogitFiles, O=DAVZ1337"
 fi
@@ -38,7 +43,7 @@ $BT/aapt2 compile --dir "$ROOT/android/app/src/main/res" -o "$OUT/res.zip"
 # CLAVE: --min-sdk-version/--target-sdk-version; sin esto Android moderno rechaza el APK
 $BT/aapt2 link -o "$OUT/base.apk" -I "$AJAR" \
   --manifest "$ROOT/android/app/src/main/AndroidManifest.xml" \
-  --java "$OUT/gen" --version-code 10 --version-name 1.8 \
+  --java "$OUT/gen" --version-code 11 --version-name 1.9 \
   --min-sdk-version 29 --target-sdk-version 35 "$OUT/res.zip"
 
 # 4) AIDL del UserService de Shizuku + Java -> dex
@@ -58,11 +63,12 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 cp "$OUT/dex/classes.dex" "$OUT/"
 cp "$ROOT/rust/$SO" "$OUT/lib/arm64-v8a/"
 cd "$OUT" && zip -q unsigned.apk classes.dex && zip -q -0 -r unsigned.apk lib
-$BT/zipalign -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+# -P 16: librerías nativas alineadas a 16 KB
+$BT/zipalign -f -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 $BT/apksigner sign --ks "$ROOT/signing/logitfiles.keystore" \
-  --ks-pass pass:$LOGITFILES_STOREPASS --key-pass pass:$LOGITFILES_STOREPASS \
+  --ks-pass env:LOGITFILES_STOREPASS --key-pass env:LOGITFILES_STOREPASS \
   --ks-key-alias logitfiles \
   --min-sdk-version 29 --v1-signing-enabled true \
   --v2-signing-enabled true --v3-signing-enabled true \
-  --out "$HOME/workspace/your_files/LogitFiles.apk" "$OUT/aligned.apk"
+  --out "$OUT/LogitFiles.apk" "$OUT/aligned.apk"
 echo APK_OK

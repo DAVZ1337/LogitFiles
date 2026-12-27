@@ -12,6 +12,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Sesión persistente de superusuario (`su`) para el modo root de solo
@@ -27,11 +28,15 @@ public final class RootShell implements PrivShell {
     private static final Object EOF = new Object();
 
     private final String shellCommand;
-    private Process process;
+    private volatile Process process;
     private BufferedWriter stdin;
     private final BlockingQueue<Object> stdoutLines = new LinkedBlockingQueue<>();
     private int counter = 0;
     private volatile boolean closed = false;
+    // Grupo de procesos del execLong en curso (0 = ninguno).
+    private static final String PID_TAG = "__LOGITFILES_PID_";
+    private volatile int group = 0;
+    private volatile AtomicBoolean longCancel = null;
 
     public RootShell() {
         this("su");
@@ -66,7 +71,7 @@ public final class RootShell implements PrivShell {
 
     public synchronized void start() throws IOException {
         if (process != null && process.isAlive()) return;
-        closed = false;
+        if (closed) throw new IOException("Sesión cancelada");
         process = new ProcessBuilder(shellCommand)
                 .redirectErrorStream(false)
                 .start();
@@ -104,7 +109,8 @@ public final class RootShell implements PrivShell {
     }
 
     public boolean isAlive() {
-        return process != null && process.isAlive() && !closed;
+        Process p = process;
+        return p != null && p.isAlive() && !closed;
     }
 
     /**
@@ -160,23 +166,59 @@ public final class RootShell implements PrivShell {
                 }
                 return new Result(code, lines);
             }
+            if (longCancel != null && line.startsWith(PID_TAG)) {
+                try {
+                    group = Integer.parseInt(line.substring(PID_TAG.length()).trim());
+                } catch (NumberFormatException ignored) {
+                }
+                if (longCancel.get()) cancel(); // se canceló mientras arrancaba
+                continue;
+            }
             lines.add(line);
         }
     }
 
-    public synchronized void close() {
-        closed = true;
-        if (process != null) {
-            try {
-                if (stdin != null) {
-                    stdin.write("exit\n");
-                    stdin.flush();
-                }
-            } catch (IOException ignored) {
-            }
-            process.destroy();
-            process = null;
+    /** En su propio grupo de procesos, para poder matarlo sin cerrar `su`. */
+    public synchronized Result execLong(String command, AtomicBoolean cancel)
+            throws IOException, TimeoutException {
+        if (cancel.get()) throw new IOException("Cancelado");
+        longCancel = cancel;
+        try {
+            String script = quote("echo " + PID_TAG + "$$; " + command);
+            return exec("if command -v setsid >/dev/null 2>&1; then setsid sh -c " + script
+                    + " </dev/null; else sh -c " + script + " </dev/null; fi", LONG_TIMEOUT_MS);
+        } finally {
+            longCancel = null;
+            group = 0;
         }
+    }
+
+    public void cancel() {
+        int pgid = group;
+        if (pgid <= 1) return;
+        new Thread(() -> {
+            Process killer = null;
+            try {
+                killer = new ProcessBuilder(shellCommand).redirectErrorStream(true).start();
+                try (BufferedWriter w = new BufferedWriter(new OutputStreamWriter(
+                        killer.getOutputStream(), StandardCharsets.UTF_8))) {
+                    w.write("kill -9 -- -" + pgid + "\nexit\n");
+                }
+                killer.waitFor(10, TimeUnit.SECONDS);
+            } catch (IOException | InterruptedException ignored) {
+            } finally {
+                if (killer != null) killer.destroy();
+            }
+        }).start();
+    }
+
+    /** Sin synchronized: se llama desde la UI con un exec quizá en curso. */
+    public void close() {
+        closed = true;
+        Process p = process;
+        process = null;
+        if (p != null) p.destroy();
+        stdoutLines.offer(EOF); // libera ya al exec que estuviera esperando
     }
 
     /** Comillas simples robustas para shell: ' -> '\'' */
