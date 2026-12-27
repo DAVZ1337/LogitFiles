@@ -20,7 +20,7 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.media.MediaMetadataRetriever;
+import android.media.ThumbnailUtils;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -37,6 +37,7 @@ import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.LruCache;
+import android.util.Size;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.View;
@@ -56,18 +57,16 @@ import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -80,6 +79,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntConsumer;
 
 import rikka.shizuku.Shizuku;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -154,6 +154,7 @@ public class MainActivity extends Activity {
     private String pickerType = null;
     private List<ZipItem> zipAll = new ArrayList<>();
     private boolean explorerDirty = false;
+    private boolean zipLoading = false;
 
     private List<Entry> allEntries = new ArrayList<>();
     private List<Entry> shownEntries = new ArrayList<>();
@@ -182,6 +183,10 @@ public class MainActivity extends Activity {
                 }
             };
     private final ExecutorService thumbPool = Executors.newFixedThreadPool(3);
+    private final Set<OpDialog> activeOps = new HashSet<>();
+    // Las que no se pudieron generar: no se reintentan en cada repintado.
+    private final Set<String> thumbFailed =
+            Collections.synchronizedSet(new HashSet<>());
     private final Set<String> thumbInFlight =
             Collections.synchronizedSet(new HashSet<>());
 
@@ -215,6 +220,13 @@ public class MainActivity extends Activity {
     private LinearLayout bottomSheet;
     private TextView sheetTitle;
     private LinearLayout sheetRows;
+
+    /** Al hilo de la UI, y solo si la pantalla sigue existiendo. */
+    private void postUi(Runnable action) {
+        main.post(() -> {
+            if (!isDestroyed()) action.run();
+        });
+    }
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
@@ -277,7 +289,20 @@ public class MainActivity extends Activity {
         updateTabs(false);
         rebuildBreadcrumb();
         loadCurrent();
-        handleExternalIntent(getIntent());
+        // Al recrearse la pantalla, el archivo recibido ya se atendió.
+        if (savedInstanceState == null
+                || Intent.ACTION_GET_CONTENT.equals(getIntent().getAction())) {
+            handleExternalIntent(getIntent());
+        }
+        new Thread(this::cleanTemporaryCopies).start();
+    }
+
+    /** Copias hechas solo para abrir archivos: se quitan pasado un rato. */
+    private void cleanTemporaryCopies() {
+        long hour = 60 * 60 * 1000L;
+        FileOps.deleteOld(new File(getCacheDir(), "incoming"), 24 * hour);
+        FileOps.deleteOld(new File(getCacheDir(), "rootopen"), 24 * hour);
+        FileOps.deleteOld(new File(root, "Download/LogitFiles/.abiertos"), hour);
     }
 
     @Override
@@ -315,6 +340,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        for (OpDialog op : new ArrayList<>(activeOps)) op.dismiss();
+        thumbPool.shutdownNow();
         if (rootShell != null) {
             rootShell.close();
             rootShell = null;
@@ -331,17 +358,24 @@ public class MainActivity extends Activity {
         // barra de estado (+4dp de aire) y levanta FAB, barra de selección
         // y hoja inferior sobre la barra de navegación/gestos.
         rootFrame.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left;
             int top;
+            int right;
             int bottom;
             if (Build.VERSION.SDK_INT >= 30) {
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                left = bars.left;
                 top = bars.top;
+                right = bars.right;
                 bottom = bars.bottom;
             } else {
+                left = insets.getSystemWindowInsetLeft();
                 top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
                 bottom = insets.getSystemWindowInsetBottom();
             }
-            v.setPadding(0, top + dp(4), 0, bottom);
+            v.setPadding(left, top + dp(4), right, bottom);
             return insets;
         });
 
@@ -574,7 +608,10 @@ public class MainActivity extends Activity {
         bottomSheet.addView(sheetTitle);
         sheetRows = new LinearLayout(this);
         sheetRows.setOrientation(LinearLayout.VERTICAL);
-        bottomSheet.addView(sheetRows);
+        // Con scroll: en horizontal no caben todas las opciones.
+        ScrollView sheetScroll = new ScrollView(this);
+        sheetScroll.addView(sheetRows);
+        bottomSheet.addView(sheetScroll);
         FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sheetLp.gravity = Gravity.BOTTOM;
@@ -1092,14 +1129,11 @@ public class MainActivity extends Activity {
                 sortEntries(entries, sort);
             }
             List<Entry> shown = filterEntries(entries, activeFilter);
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != loadGen || zipMode) return;
                 loadingBar.setVisibility(View.GONE);
-                allEntries = entries;
-                shownEntries = shown;
                 currentReadable = readable;
-                adapter.notifyDataSetChanged();
-                updateEmpty();
+                showLoaded(entries, shown, activeFilter);
             });
         }).start();
     }
@@ -1211,13 +1245,22 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private void showLoaded(List<Entry> entries, List<Entry> shown, String usedFilter) {
+        filterGen++; // un filtro pendiente sería sobre la carpeta anterior
+        allEntries = entries;
+        shownEntries = shown;
+        adapter.notifyDataSetChanged();
+        updateEmpty();
+        if (!usedFilter.equals(filter)) applyFilterAsync(); // se escribió mientras cargaba
+    }
+
     private void applyFilterAsync() {
         final List<Entry> snapshot = allEntries;
         final String activeFilter = filter;
         final int gen = ++filterGen;
         new Thread(() -> {
             List<Entry> shown = filterEntries(snapshot, activeFilter);
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != filterGen || zipMode) return;
                 shownEntries = shown;
                 adapter.notifyDataSetChanged();
@@ -1267,13 +1310,7 @@ public class MainActivity extends Activity {
             toggleSelected(e);
         } else if (rootMode) {
             if (e.dir && privKind == PRIV_SAF) {
-                safStack.add(new SafCrumb(e.safId, e.name));
-                selected.clear();
-                if (searchRow.getVisibility() == View.VISIBLE) showSearch(false);
-                filter = "";
-                refreshHeader();
-                rebuildBreadcrumb();
-                loadRootCurrent();
+                openSafFolder(e);
             } else if (e.dir) {
                 navigateRoot(e.file.getAbsolutePath());
             } else if (e.special) {
@@ -1290,6 +1327,11 @@ public class MainActivity extends Activity {
         } else {
             openFile(e.file);
         }
+    }
+
+    private void openSafFolder(Entry e) {
+        safStack.add(new SafCrumb(e.safId, e.name));
+        navigateSafTo(safStack.size() - 1);
     }
 
     private void onRowLongClick(int position) {
@@ -1374,13 +1416,15 @@ public class MainActivity extends Activity {
     }
 
     private void loadThumb(Entry e, Holder h, String key) {
+        if (thumbFailed.contains(key)) return;
         if (!thumbInFlight.add(key)) return; // ya se está generando
         thumbPool.execute(() -> {
             Bitmap bmp = null;
             try {
                 // Caché en disco: reentrar en una carpeta es instantáneo.
                 File cacheFile = new File(getCacheDir(),
-                        "thumbs/" + Integer.toHexString(key.hashCode()) + ".png");
+                        "thumbs/" + Integer.toHexString(key.hashCode()) + "-"
+                                + e.size + "-" + e.modified + ".png");
                 if (cacheFile.isFile()) {
                     bmp = BitmapFactory.decodeFile(cacheFile.getAbsolutePath());
                 }
@@ -1394,12 +1438,13 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception | OutOfMemoryError ignored) {}
+            if (bmp == null) thumbFailed.add(key);
             thumbInFlight.remove(key);
             if (bmp == null) return;
             final Bitmap done = bmp;
             thumbCache.put(key, done);
-            main.post(() -> {
+            postUi(() -> {
                 if (key.equals(h.iconBox.getTag())) {
                     applyThumb(h, done);
                 } else {
@@ -1419,7 +1464,7 @@ public class MainActivity extends Activity {
         h.boundIconRes = -1;
     }
 
-    private Bitmap makeThumb(Entry e) {
+    private Bitmap makeThumb(Entry e) throws IOException {
         String path = e.file.getAbsolutePath();
         String ext = extensionOf(e.name);
         int target = dp(104);
@@ -1437,41 +1482,15 @@ public class MainActivity extends Activity {
             d.draw(canvas);
             return bmp;
         }
+        // El sistema ya respeta la rotación EXIF y reduce al decodificar.
+        Size size = new Size(target, target);
         if (isOneOf(ext, "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic")) {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(path, bounds);
-            if (bounds.outWidth <= 0) return null;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 1;
-            while (bounds.outWidth / (opts.inSampleSize * 2) >= target
-                    && bounds.outHeight / (opts.inSampleSize * 2) >= target) {
-                opts.inSampleSize *= 2;
-            }
-            return BitmapFactory.decodeFile(path, opts);
+            return ThumbnailUtils.createImageThumbnail(e.file, size, null);
         }
-        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-        try {
-            mmr.setDataSource(path);
-            if (isOneOf(ext, "mp3", "m4a", "flac", "ogg", "opus")) {
-                byte[] art = mmr.getEmbeddedPicture();
-                if (art == null) return null;
-                return BitmapFactory.decodeByteArray(art, 0, art.length);
-            }
-            Bitmap frame = mmr.getFrameAtTime(1000000,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-            if (frame == null) return null;
-            if (frame.getWidth() > target * 2) {
-                Bitmap scaled = Bitmap.createScaledBitmap(frame,
-                        target * 2, Math.max(1, frame.getHeight() * target * 2
-                                / frame.getWidth()), true);
-                if (scaled != frame) frame.recycle();
-                return scaled;
-            }
-            return frame;
-        } finally {
-            try { mmr.release(); } catch (Exception ignored) {}
+        if (isOneOf(ext, "mp3", "m4a", "flac", "ogg", "opus")) {
+            return ThumbnailUtils.createAudioThumbnail(e.file, size, null);
         }
+        return ThumbnailUtils.createVideoThumbnail(e.file, size, null);
     }
 
     private void showMoreMenu(View anchor) {
@@ -1560,14 +1579,16 @@ public class MainActivity extends Activity {
                     sortMode = which;
                     prefs.edit().putInt("sortMode", sortMode).apply();
                     d.dismiss();
-                    final List<Entry> snapshot = allEntries;
+                    final List<Entry> snapshot = new ArrayList<>(allEntries);
+                    final int sort = sortMode;
                     final String activeFilter = filter;
                     final int gen = ++filterGen;
                     new Thread(() -> {
-                        sortEntries(snapshot, sortMode);
+                        sortEntries(snapshot, sort);
                         List<Entry> shown = filterEntries(snapshot, activeFilter);
-                        main.post(() -> {
+                        postUi(() -> {
                             if (gen != filterGen || zipMode) return;
+                            allEntries = snapshot;
                             shownEntries = shown;
                             adapter.notifyDataSetChanged();
                         });
@@ -1635,7 +1656,7 @@ public class MainActivity extends Activity {
             actions.add(new SheetAction("Pegar aquí",
                     (clipboardCut ? "Mover " : "Copiar ") + clipboard.size()
                             + (clipboard.size() == 1 ? " elemento" : " elementos"),
-                    rootMode ? this::runPrivPaste : this::askPaste));
+                    rootMode ? this::askPrivPaste : this::askPaste));
         }
         showSheet("Crear", actions);
     }
@@ -1647,25 +1668,35 @@ public class MainActivity extends Activity {
                 || path.startsWith(privBasePath + "/"));
     }
 
-    private void runPrivShell(String title, String cmd, String okMsg) {
-        OpDialog progress = new OpDialog(title, false, () -> {});
+    private void cancelPriv(AtomicBoolean cancel) {
+        cancel.set(true);
+        PrivShell shell = rootShell;
+        if (shell != null) shell.cancel();
+    }
+
+    /** Ejecuta los comandos en orden; para en el primero que falle. */
+    private void runPrivShell(String title, List<String> commands, String okMsg) {
+        final PrivShell shell = rootShell;
+        if (shell == null) return;
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        OpDialog progress = new OpDialog(title, false, () -> cancelPriv(cancel));
         progress.show();
         new Thread(() -> {
-            boolean ok = false;
+            boolean ok = true;
             try {
-                ok = rootShell.exec(cmd, 120000).code == 0;
-            } catch (Exception ignored) {
+                for (String command : commands) {
+                    ok = shell.execLong(command, cancel).code == 0;
+                    if (!ok) break;
+                }
+            } catch (Exception e) {
+                ok = false;
             }
             final boolean done = ok;
-            main.post(() -> {
-                progress.dismiss();
-                if (done) {
-                    clearSelection();
-                    loadRootCurrent();
-                    toast(okMsg);
-                } else {
-                    toast("La operación no se pudo completar");
-                }
+            progress.finish(() -> {
+                clearSelection();
+                if (rootMode) loadRootCurrent();
+                toast(done ? okMsg : cancel.get() ? "Cancelado"
+                        : "La operación no se pudo completar");
             });
         }).start();
     }
@@ -1685,13 +1716,12 @@ public class MainActivity extends Activity {
                         + (entries.size() == 1 ? " elemento" : " elementos")
                         + " de forma permanente.")
                 .setPositiveButton("Borrar", (d, w) -> {
-                    StringBuilder cmd = new StringBuilder();
+                    List<String> commands = new ArrayList<>();
                     for (Entry e : entries) {
-                        if (cmd.length() > 0) cmd.append(" && ");
-                        cmd.append("rm -rf -- ")
-                                .append(RootShell.quote(e.file.getAbsolutePath()));
+                        commands.add("rm -rf -- "
+                                + RootShell.quote(e.file.getAbsolutePath()));
                     }
-                    runPrivShell("Borrando…", cmd.toString(), "Borrado completado");
+                    runPrivShell("Borrando…", commands, "Borrado completado");
                 })
                 .setNegativeButton("Cancelar", null)
                 .show();
@@ -1712,12 +1742,19 @@ public class MainActivity extends Activity {
                         toast("Nombre no válido");
                         return;
                     }
-                    String dest = rootPath + "/" + name;
-                    runPrivShell("Renombrando…",
-                            "test ! -e " + RootShell.quote(dest)
-                                    + " && mv -- "
-                                    + RootShell.quote(e.file.getAbsolutePath())
-                                    + " " + RootShell.quote(dest),
+                    if (name.equals(e.name)) return;
+                    String from = RootShell.quote(e.file.getAbsolutePath());
+                    String dest = RootShell.quote(rootPath + "/" + name);
+                    String tmp = RootShell.quote(rootPath + "/" + privTempName());
+                    // Si solo cambian mayúsculas, el destino «existe» porque es
+                    // el mismo archivo: se pasa por un nombre intermedio.
+                    String command = name.equalsIgnoreCase(e.name)
+                            ? "mv -- " + from + " " + tmp + " && if [ ! -e " + dest
+                                    + " ] && mv -- " + tmp + " " + dest
+                                    + "; then true; else mv -- " + tmp + " " + from
+                                    + "; false; fi"
+                            : "test ! -e " + dest + " && mv -- " + from + " " + dest;
+                    runPrivShell("Renombrando…", Collections.singletonList(command),
                             "Renombrado completado");
                 })
                 .setNegativeButton("Cancelar", null)
@@ -1738,28 +1775,158 @@ public class MainActivity extends Activity {
                         return;
                     }
                     runPrivShell("Creando carpeta…",
-                            "mkdir -- " + RootShell.quote(rootPath + "/" + name),
+                            Collections.singletonList("mkdir -- "
+                                    + RootShell.quote(rootPath + "/" + name)),
                             "Carpeta creada");
                 })
                 .setNegativeButton("Cancelar", null)
                 .show();
     }
 
-    private void runPrivPaste() {
+    private String privTempName() {
+        return ".logitfiles-tmp-" + System.nanoTime();
+    }
+
+    private void askPrivPaste() {
         if (clipboard == null || clipboard.isEmpty()
                 || !privWritablePath(rootPath)) return;
-        List<File> sources = new ArrayList<>(clipboard);
-        boolean cut = clipboardCut;
-        StringBuilder cmd = new StringBuilder();
-        for (File src : sources) {
-            if (cmd.length() > 0) cmd.append(" && ");
-            cmd.append(cut ? "mv -- " : "cp -r -- ")
-                    .append(RootShell.quote(src.getAbsolutePath()))
-                    .append(" ").append(RootShell.quote(rootPath + "/"));
+        final List<File> sources = new ArrayList<>(clipboard);
+        final boolean cut = clipboardCut;
+        final String destDir = rootPath;
+        final PrivShell shell = rootShell;
+        new Thread(() -> {
+            boolean conflict = false;
+            try {
+                for (File src : sources) {
+                    if (privTest(shell, "-e", destDir + "/" + src.getName())) {
+                        conflict = true;
+                        break;
+                    }
+                }
+            } catch (Exception e) {
+                postUi(() -> toast("No se pudo consultar la carpeta"));
+                return;
+            }
+            final boolean conflictF = conflict;
+            postUi(() -> {
+                if (!conflictF) {
+                    runPrivPaste(shell, sources, destDir, FileOps.SKIP, cut);
+                    return;
+                }
+                showConflictSheet(policy ->
+                        runPrivPaste(shell, sources, destDir, policy, cut));
+            });
+        }).start();
+    }
+
+    private void showConflictSheet(IntConsumer run) {
+        List<SheetAction> actions = new ArrayList<>();
+        actions.add(new SheetAction("Saltar los que ya existan", null,
+                () -> run.accept(FileOps.SKIP)));
+        actions.add(new SheetAction("Renombrar los nuevos", null,
+                () -> run.accept(FileOps.RENAME)));
+        actions.add(new SheetAction("Sobrescribir",
+                "Las carpetas se fusionan; no se borra lo que ya hay en ellas",
+                () -> run.accept(FileOps.OVERWRITE)));
+        showSheet("Ya existen elementos con ese nombre", actions);
+    }
+
+    private void runPrivPaste(PrivShell shell, List<File> sources, String destDir,
+                              int policy, boolean cut) {
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        OpDialog progress = new OpDialog(cut ? "Moviendo…" : "Copiando…", false,
+                () -> cancelPriv(cancel));
+        progress.show();
+        new Thread(() -> {
+            int[] counts = new int[3];
+            for (File src : sources) {
+                if (cancel.get()) break;
+                progress.update(0, 0, src.getName());
+                FileOps.Outcome outcome;
+                try {
+                    outcome = privPasteOne(shell, src, destDir, policy, cut, cancel);
+                } catch (Exception e) {
+                    outcome = FileOps.Outcome.FAILED;
+                }
+                counts[outcome.ordinal()]++;
+            }
+            progress.finish(() -> {
+                if (cut && counts[2] == 0 && !cancel.get()) clipboard = null;
+                clearSelection();
+                if (rootMode) loadRootCurrent();
+                toast(pasteSummary(counts, cut, cancel.get()));
+            });
+        }).start();
+    }
+
+    private String pasteSummary(int[] counts, boolean cut, boolean cancelled) {
+        String msg = counts[0] + (cut ? " movidos" : " copiados");
+        if (counts[1] > 0) msg += " · " + counts[1] + " saltados";
+        if (counts[2] > 0) msg += " · " + counts[2] + " con error";
+        if (cancelled) msg += " · cancelado";
+        return msg;
+    }
+
+    private boolean privTest(PrivShell shell, String flag, String path) throws Exception {
+        int code = shell.exec("[ " + flag + " " + RootShell.quote(path) + " ]", 15000).code;
+        // Un fallo no es un «no existe»: de eso depende qué se borra al deshacer.
+        if (code != 0 && code != 1) throw new IOException("Comprobación fallida");
+        return code == 0;
+    }
+
+    /** Mismas reglas que FileOps.paste, pero con la shell privilegiada. */
+    private FileOps.Outcome privPasteOne(PrivShell shell, File src, String destDir,
+                                         int policy, boolean cut, AtomicBoolean cancel)
+            throws Exception {
+        String from = src.getAbsolutePath();
+        String to = destDir + "/" + src.getName();
+        if (from.equals(to)) return FileOps.Outcome.SKIPPED;
+        // Ni dentro de sí misma ni sobre una carpeta que la contiene.
+        if (to.startsWith(from + "/") || from.startsWith(to + "/")) {
+            return FileOps.Outcome.FAILED;
         }
-        clipboard = null;
-        runPrivShell(cut ? "Moviendo…" : "Copiando…", cmd.toString(),
-                cut ? "Movido" : "Copiado");
+        boolean exists = privTest(shell, "-e", to);
+        if (exists && policy == FileOps.SKIP) return FileOps.Outcome.SKIPPED;
+        if (exists && policy == FileOps.RENAME) {
+            boolean dir = privTest(shell, "-d", from);
+            String stem = dir ? src.getName() : FileOps.stripExtension(src.getName());
+            String ext = src.getName().substring(stem.length());
+            for (int i = 2; exists; i++) {
+                to = destDir + "/" + stem + " (" + i + ")" + ext;
+                exists = privTest(shell, "-e", to);
+            }
+        }
+        String qFrom = RootShell.quote(from);
+        String qTo = RootShell.quote(to);
+        String copy;
+        String undo;
+        if (!exists) {
+            copy = "cp -r -- " + qFrom + " " + qTo;
+            undo = "rm -rf -- " + qTo; // no existía: es solo la copia a medias
+        } else {
+            boolean dir = privTest(shell, "-d", from);
+            if (dir != privTest(shell, "-d", to)) return FileOps.Outcome.FAILED;
+            if (dir) {
+                copy = "cp -r -- " + qFrom + " " + RootShell.quote(destDir + "/");
+                undo = null; // fusionada con lo que había: no se toca
+            } else {
+                String tmp = RootShell.quote(destDir + "/" + privTempName());
+                copy = "cp -- " + qFrom + " " + tmp + " && mv -f -- " + tmp + " " + qTo;
+                undo = "rm -f -- " + tmp;
+            }
+        }
+        boolean ok = false;
+        try {
+            ok = shell.execLong(copy, cancel).code == 0;
+        } finally {
+            if (!ok && undo != null && shell.isAlive()) shell.exec(undo, 60000);
+        }
+        if (!ok) return FileOps.Outcome.FAILED;
+        // El origen se borra solo con la copia terminada.
+        if (cut && shell.exec("rm -rf -- " + qFrom, 10 * 60 * 1000L).code != 0) {
+            return FileOps.Outcome.FAILED;
+        }
+        return FileOps.Outcome.DONE;
     }
 
     // ---------- Abrir desde otras apps / selector de archivos ----------
@@ -1850,12 +2017,7 @@ public class MainActivity extends Activity {
                     Intent view = new Intent(Intent.ACTION_VIEW);
                     view.setDataAndType(uri, type != null ? type : "*/*");
                     view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    Intent chooser = Intent.createChooser(view, "Abrir con");
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-                                new ComponentName[]{new ComponentName(
-                                        this, MainActivity.class)});
-                    }
+                    Intent chooser = chooserWithoutSelf(view, "Abrir con");
                     try {
                         startActivity(chooser);
                     } catch (ActivityNotFoundException e) {
@@ -1987,36 +2149,6 @@ public class MainActivity extends Activity {
         return clean;
     }
 
-    private long querySize(Uri uri) {
-        try (Cursor cursor = getContentResolver().query(uri,
-                new String[]{OpenableColumns.SIZE}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                int idx = cursor.getColumnIndex(OpenableColumns.SIZE);
-                if (idx >= 0 && !cursor.isNull(idx)) return cursor.getLong(idx);
-            }
-        } catch (Exception ignored) {
-        }
-        return -1;
-    }
-
-    // Destino sin sobrescribir: si ya existe un archivo con ese nombre
-    // y el mismo tamaño, se reutiliza; si no, «nombre (1).ext», etc.
-    private File uniqueDest(File dir, String name, long size) {
-        File dest = new File(dir, name);
-        if (!dest.exists()) return dest;
-        if (size >= 0 && dest.isFile() && dest.length() == size) return dest;
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        for (int i = 1; i < 1000; i++) {
-            File candidate = new File(dir, base + " (" + i + ")" + ext);
-            if (!candidate.exists()) return candidate;
-            if (size >= 0 && candidate.isFile()
-                    && candidate.length() == size) return candidate;
-        }
-        return new File(dir, base + " " + System.currentTimeMillis() + ext);
-    }
-
     private void copyIncomingZip(Uri uri, String name) {
         String clean = sanitizeFileName(name);
         final String safe = clean == null ? "archivo.zip" : clean;
@@ -2024,26 +2156,15 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             File dest = null;
             try {
-                File dir = new File(getCacheDir(), "incoming");
-                if (!dir.exists()) dir.mkdirs();
-                dest = uniqueDest(dir, safe, querySize(uri));
-                if (!dest.isFile() || dest.length() == 0) {
-                    try (InputStream in = getContentResolver()
-                            .openInputStream(uri);
-                         OutputStream out = new FileOutputStream(dest)) {
-                        if (in == null) throw new IOException("sin flujo");
-                        byte[] buffer = new byte[64 * 1024];
-                        int read;
-                        while ((read = in.read(buffer)) > 0) {
-                            out.write(buffer, 0, read);
-                        }
-                    }
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    dest = FileOps.saveIncoming(in, new File(getCacheDir(), "incoming"), safe);
                 }
+                dest.setLastModified(System.currentTimeMillis()); // en uso: que no se limpie
             } catch (Exception e) {
                 dest = null;
             }
             final File result = dest;
-            main.post(() -> {
+            postUi(() -> {
                 if (result != null && result.isFile()) openZip(result);
                 else toast("No se pudo abrir el ZIP");
             });
@@ -2061,26 +2182,14 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             File dest = null;
             try {
-                File dir = new File(root, "Download/LogitFiles");
-                if (!dir.exists()) dir.mkdirs();
-                dest = uniqueDest(dir, safe, querySize(uri));
-                if (!dest.isFile() || dest.length() == 0) {
-                    try (InputStream in = getContentResolver()
-                            .openInputStream(uri);
-                         OutputStream out = new FileOutputStream(dest)) {
-                        if (in == null) throw new IOException("sin flujo");
-                        byte[] buffer = new byte[64 * 1024];
-                        int read;
-                        while ((read = in.read(buffer)) > 0) {
-                            out.write(buffer, 0, read);
-                        }
-                    }
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    dest = FileOps.saveIncoming(in, new File(root, "Download/LogitFiles"), safe);
                 }
             } catch (Exception e) {
                 dest = null;
             }
             final File result = dest;
-            main.post(() -> {
+            postUi(() -> {
                 if (result != null && result.isFile()) {
                     showExternalFile(result, uri, type);
                 } else {
@@ -2111,12 +2220,20 @@ public class MainActivity extends Activity {
         return name.toLowerCase(Locale.ROOT).endsWith(".zip");
     }
 
+    /** Quita LogitFiles del selector: abriría una copia de lo mismo. */
+    private Intent chooserWithoutSelf(Intent intent, String title) {
+        Intent chooser = Intent.createChooser(intent, title);
+        chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                new ComponentName[]{new ComponentName(this, MainActivity.class)});
+        return chooser;
+    }
+
     private void openFile(File f) {
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(ShareProvider.uriFor(f), ShareProvider.mimeOf(f));
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
-            startActivity(Intent.createChooser(intent, "Abrir con"));
+            startActivity(chooserWithoutSelf(intent, "Abrir con"));
         } catch (ActivityNotFoundException e) {
             toast("No hay ninguna app para abrir este archivo");
         }
@@ -2155,6 +2272,9 @@ public class MainActivity extends Activity {
             }
         } catch (ActivityNotFoundException e) {
             toast("No hay ninguna app para compartir");
+        } catch (RuntimeException e) {
+            // Android limita el tamaño del envío a otra app.
+            toast("Son demasiados archivos para compartirlos a la vez");
         }
     }
 
@@ -2164,6 +2284,7 @@ public class MainActivity extends Activity {
     }
 
     private void showMessage(String title, String msg) {
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(msg)
@@ -2257,9 +2378,10 @@ public class MainActivity extends Activity {
                         return;
                     }
                     File dest = new File(file.getParentFile(), name);
-                    if (dest.exists() && !dest.equals(file)) {
+                    if (dest.exists() && !dest.equals(file)
+                            && !FileOps.onlyCaseChanges(file, dest)) {
                         toast("Ya existe algo con ese nombre");
-                    } else if (file.renameTo(dest)) {
+                    } else if (FileOps.rename(file, dest)) {
                         clearSelection();
                         loadCurrent();
                     } else {
@@ -2313,7 +2435,7 @@ public class MainActivity extends Activity {
         if (f.isDirectory()) {
             new Thread(() -> {
                 long[] stats = folderStats(f);
-                main.post(() -> {
+                postUi(() -> {
                     if (dialog.isShowing()) {
                         text.setText(base + "\nTamaño: " + humanSize(stats[0])
                                 + "\nContenido: " + stats[1] + " archivos, "
@@ -2346,6 +2468,7 @@ public class MainActivity extends Activity {
             cancelled.set(true);
             shell.close();
         });
+        progress.keepAlive = false;
         progress.show();
         new Thread(() -> {
             boolean ok = false;
@@ -2362,7 +2485,7 @@ public class MainActivity extends Activity {
             final boolean granted = ok;
             main.post(() -> {
                 progress.dismiss();
-                if (cancelled.get()) {
+                if (cancelled.get() || isDestroyed()) {
                     shell.close();
                     return;
                 }
@@ -2462,7 +2585,7 @@ public class MainActivity extends Activity {
             } catch (SecurityException ignored) {
             }
             boolean direct = files != null && files.length > 0;
-            main.post(() -> {
+            postUi(() -> {
                 if (direct) {
                     current = dir;
                     selected.clear();
@@ -2598,7 +2721,7 @@ public class MainActivity extends Activity {
                 .daemon(false)
                 .processNameSuffix("priv")
                 .tag("LogitFilesPriv")
-                .version(4);
+                .version(5); // subir al cambiar PrivService
         AtomicBoolean done = new AtomicBoolean(false);
         ServiceConnection[] connHolder = new ServiceConnection[1];
         OpDialog progress = new OpDialog("Conectando con Shizuku…", false, () -> {
@@ -2608,6 +2731,8 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
         });
+        progress.keepAlive = false;
+        progress.closeOnCancel = true;
         progress.show();
         main.postDelayed(() -> {
             if (!done.get()) {
@@ -2640,7 +2765,7 @@ public class MainActivity extends Activity {
                     }
                     final boolean granted = ok;
                     main.post(() -> {
-                        if (done.get()) {
+                        if (done.get() || isDestroyed()) {
                             shell.close();
                             return;
                         }
@@ -2817,7 +2942,7 @@ public class MainActivity extends Activity {
             List<Entry> shown = filterEntries(entries, activeFilter);
             final boolean readableF = readable;
             final List<Entry> entriesF = entries;
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != loadGen || !rootMode || privKind != PRIV_SAF || zipMode) {
                     return;
                 }
@@ -2829,11 +2954,8 @@ public class MainActivity extends Activity {
                     else showAndroidSpecialDialog(which);
                     return;
                 }
-                allEntries = entriesF;
-                shownEntries = shown;
                 currentReadable = readableF;
-                adapter.notifyDataSetChanged();
-                updateEmpty();
+                showLoaded(entriesF, shown, activeFilter);
             });
         }).start();
     }
@@ -2887,9 +3009,17 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            return "";
+        }
+    }
+
     private void showAbout() {
         showMessage("Acerca de LogitFiles",
-                "LogitFiles 1.5\n"
+                "LogitFiles " + appVersion() + "\n"
                         + "Explorador de archivos con núcleo Rust para ZIP.\n\n"
                         + "Incluye Shizuku-API 13.1.5 (dev.rikka.shizuku), "
                         + "licencia Apache-2.0. "
@@ -2933,9 +3063,9 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             RootShell.Result result;
             try {
-                result = shell.exec(RootShell.buildListCommand(dir, hidden), 45000);
+                result = shell.exec(RootShell.buildListCommand(dir, hidden), 180000);
             } catch (TimeoutException e) {
-                main.post(() -> {
+                postUi(() -> {
                     if (gen == loadGen && rootMode && !zipMode) {
                         loadingBar.setVisibility(View.GONE);
                         handleRootSessionLost("El listado tardó demasiado y la "
@@ -2944,7 +3074,7 @@ public class MainActivity extends Activity {
                 });
                 return;
             } catch (IOException e) {
-                main.post(() -> {
+                postUi(() -> {
                     if (gen == loadGen && rootMode && !zipMode) {
                         loadingBar.setVisibility(View.GONE);
                         handleRootSessionLost("La sesión de superusuario se cerró.");
@@ -2965,14 +3095,11 @@ public class MainActivity extends Activity {
                 sortEntries(entries, sort);
             }
             List<Entry> shown = filterEntries(entries, activeFilter);
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != loadGen || !rootMode || zipMode) return;
                 loadingBar.setVisibility(View.GONE);
-                allEntries = entries;
-                shownEntries = shown;
                 currentReadable = readable;
-                adapter.notifyDataSetChanged();
-                updateEmpty();
+                showLoaded(entries, shown, activeFilter);
             });
         }).start();
     }
@@ -3027,13 +3154,21 @@ public class MainActivity extends Activity {
      * Copia con su desde root a un destino normal (Descargas o caché privada)
      * y deja lo copiado legible. Nunca escribe dentro del sistema.
      */
-    private void rootCopyPath(String src, File dest, long timeoutMs) throws Exception {
-        String cmd = "cp -r -- " + RootShell.quote(src) + " "
-                + RootShell.quote(dest.getAbsolutePath())
-                + " && { chmod -R a+rX " + RootShell.quote(dest.getAbsolutePath())
-                + " 2>/dev/null; true; }";
-        RootShell.Result r = rootShell.exec(cmd, timeoutMs);
-        if (r.code != 0) throw new IOException("cp salió con código " + r.code);
+    private void rootCopyPath(String src, File dest, AtomicBoolean cancel) throws Exception {
+        PrivShell shell = rootShell;
+        String to = RootShell.quote(dest.getAbsolutePath());
+        // find no sigue enlaces: chmod -R sobre uno cambiaría permisos fuera.
+        String cmd = "cp -r -- " + RootShell.quote(src) + " " + to
+                + " && { find " + to + " ! -type l -exec chmod a+rX {} + 2>/dev/null; true; }";
+        int code;
+        try {
+            code = shell.execLong(cmd, cancel).code;
+        } finally {
+            // dest es siempre un nombre nuevo: solo se quita la copia a medias.
+            if (cancel.get() && shell.isAlive()) shell.exec("rm -rf -- " + to, 60000);
+        }
+        if (cancel.get()) throw new IOException("Cancelado");
+        if (code != 0) throw new IOException("cp salió con código " + code);
     }
 
     private boolean rootSessionDead() {
@@ -3050,7 +3185,7 @@ public class MainActivity extends Activity {
         File base = downloadLogitFilesDir();
         AtomicBoolean cancel = new AtomicBoolean(false);
         OpDialog progress = new OpDialog("Copiando a Descargas…", false,
-                () -> cancel.set(true));
+                () -> cancelPriv(cancel));
         progress.show();
         new Thread(() -> {
             int ok = 0;
@@ -3065,11 +3200,11 @@ public class MainActivity extends Activity {
                 }
                 progress.update(0, 0, e.name);
                 try {
-                    File dest = uniqueFile(new File(base, e.name));
+                    File dest = FileOps.uniqueFile(new File(base, e.name));
                     if (privKind == PRIV_SAF) {
-                        copySafRecursive(e.safId, dest, cancel);
+                        copySafRecursive(e.safId, dest, e.modified, cancel);
                     } else {
-                        rootCopyPath(e.file.getAbsolutePath(), dest, 15 * 60 * 1000L);
+                        rootCopyPath(e.file.getAbsolutePath(), dest, cancel);
                     }
                     ok++;
                 } catch (Exception ex) {
@@ -3084,8 +3219,7 @@ public class MainActivity extends Activity {
             final int skippedF = skipped;
             final int errorsF = errors;
             final boolean lostF = sessionLost;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 if (lostF) {
                     handleRootSessionLost("La sesión privilegiada se cerró "
                             + "durante la copia.");
@@ -3104,8 +3238,8 @@ public class MainActivity extends Activity {
     }
 
     /** Copia recursiva SAF por streams a un destino normal. */
-    private void copySafRecursive(String docId, File dest, AtomicBoolean cancel)
-            throws Exception {
+    private void copySafRecursive(String docId, File dest, long modified,
+                                  AtomicBoolean cancel) throws Exception {
         if (cancel.get()) throw new IOException("Cancelado");
         Uri docUri = DocumentsContract.buildDocumentUriUsingTree(safTreeUri, docId);
         String mime = null;
@@ -3119,18 +3253,12 @@ public class MainActivity extends Activity {
                 throw new IOException("No se pudo crear la carpeta destino");
             }
             for (Entry child : safChildren(safTreeUri, docId, true)) {
-                copySafRecursive(child.safId, new File(dest, child.name), cancel);
+                copySafRecursive(child.safId, new File(dest, child.name), child.modified, cancel);
             }
         } else {
-            byte[] buf = new byte[512 * 1024];
-            try (InputStream in = getContentResolver().openInputStream(docUri);
-                 OutputStream out = new FileOutputStream(dest)) {
+            try (InputStream in = getContentResolver().openInputStream(docUri)) {
                 if (in == null) throw new IOException("Sin acceso al archivo");
-                int read;
-                while ((read = in.read(buf)) > 0) {
-                    if (cancel.get()) throw new IOException("Cancelado");
-                    out.write(buf, 0, read);
-                }
+                FileOps.write(in, dest, modified, cancel);
             }
         }
     }
@@ -3151,17 +3279,17 @@ public class MainActivity extends Activity {
         File dest = new File(cacheDir, safeName);
         AtomicBoolean cancel = new AtomicBoolean(false);
         OpDialog progress = new OpDialog("Copiando a la caché…", false,
-                () -> cancel.set(true));
+                () -> cancelPriv(cancel));
         progress.show();
         new Thread(() -> {
             String error = null;
             boolean sessionLost = false;
             try {
-                if (dest.exists()) deleteRecursive(dest, new AtomicBoolean(false));
+                if (dest.exists()) FileOps.deleteRecursive(dest, new AtomicBoolean(false));
                 if (privKind == PRIV_SAF) {
-                    copySafRecursive(e.safId, dest, cancel);
+                    copySafRecursive(e.safId, dest, 0, cancel); // fecha de hoy: cuenta para la limpieza
                 } else {
-                    rootCopyPath(e.file.getAbsolutePath(), dest, 10 * 60 * 1000L);
+                    rootCopyPath(e.file.getAbsolutePath(), dest, cancel);
                 }
             } catch (Exception ex) {
                 if (privKind != PRIV_SAF && rootSessionDead()) sessionLost = true;
@@ -3169,8 +3297,7 @@ public class MainActivity extends Activity {
             }
             final String errorF = error;
             final boolean lostF = sessionLost;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 if (cancel.get()) {
                     toast("Cancelado");
                 } else if (lostF) {
@@ -3200,7 +3327,8 @@ public class MainActivity extends Activity {
                             ? "Se copia antes a Descargas/LogitFiles"
                             : "Se copia antes a la caché de la app",
                     () -> {
-                        if (e.dir) navigateRoot(e.file.getAbsolutePath());
+                        if (e.dir && privKind == PRIV_SAF) openSafFolder(e);
+                        else if (e.dir) navigateRoot(e.file.getAbsolutePath());
                         else openRootFile(e, isZipName(e.name));
                     }));
             actions.add(new SheetAction("Copiar a Descargas",
@@ -3278,7 +3406,7 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 try {
                     int count = safChildren(safTreeUri, e.safId, true).size();
-                    main.post(() -> {
+                    postUi(() -> {
                         if (dialog.isShowing()) {
                             text.setText(base + "\nContenido directo: " + count
                                     + " elementos");
@@ -3313,7 +3441,7 @@ public class MainActivity extends Activity {
                 }
                 final String extraF = extra;
                 if (!extraF.isEmpty()) {
-                    main.post(() -> {
+                    postUi(() -> {
                         if (dialog.isShowing()) text.setText(base + extraF);
                     });
                 }
@@ -3337,7 +3465,7 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 try {
                     int count = safChildren(safTreeUri, docId, true).size();
-                    main.post(() -> {
+                    postUi(() -> {
                         if (safDialog.isShowing()) {
                             safText.setText("Ruta: " + path
                                     + "\nTipo: Carpeta concedida (solo lectura)"
@@ -3389,7 +3517,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
             final String msgF = msg;
-            main.post(() -> {
+            postUi(() -> {
                 if (dialog.isShowing()) text.setText(msgF);
             });
         }).start();
@@ -3399,7 +3527,7 @@ public class MainActivity extends Activity {
     private void runCompressRoot(List<File> files, File dest, int level) {
         AtomicBoolean cancel = new AtomicBoolean(false);
         OpDialog progress = new OpDialog("Comprimiendo…", true, () -> {
-            cancel.set(true);
+            cancelPriv(cancel);
             NativeCore.nativeCancel();
         });
         progress.show();
@@ -3425,11 +3553,11 @@ public class MainActivity extends Activity {
                 }
                 progress.update(0, 0, "Copiando " + f.getName() + "…");
                 try {
-                    File cached = uniqueFile(new File(cacheBase, f.getName()));
+                    File cached = FileOps.uniqueFile(new File(cacheBase, f.getName()));
                     if (privKind == PRIV_SAF && e != null && e.safId != null) {
-                        copySafRecursive(e.safId, cached, cancel);
+                        copySafRecursive(e.safId, cached, e.modified, cancel);
                     } else {
-                        rootCopyPath(f.getAbsolutePath(), cached, 15 * 60 * 1000L);
+                        rootCopyPath(f.getAbsolutePath(), cached, cancel);
                     }
                     cachePaths.add(cached.getAbsolutePath());
                 } catch (Exception ex) {
@@ -3452,21 +3580,19 @@ public class MainActivity extends Activity {
                     result = "ERROR|Error interno al comprimir.";
                 }
             }
-            // Limpieza de la caché: permisos para poder borrar lo copiado por root.
+            // Limpieza con la misma identidad que copió; rm no sigue enlaces.
             try {
                 if (privKind != PRIV_SAF && !rootSessionDead()) {
-                    rootShell.exec("chmod -R a+rwX "
-                            + RootShell.quote(cacheBase.getAbsolutePath())
-                            + " 2>/dev/null; true", 30000);
+                    rootShell.exec("rm -rf -- "
+                            + RootShell.quote(cacheBase.getAbsolutePath()), 120000);
                 }
             } catch (Exception ignored) {
             }
-            deleteRecursive(cacheBase, new AtomicBoolean(false));
+            FileOps.deleteRecursive(cacheBase, new AtomicBoolean(false));
             final String r = result;
             final int skippedF = skipped;
             final boolean lostF = sessionLost;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 if (lostF) {
                     handleRootSessionLost("La sesión privilegiada se cerró "
                             + "durante la copia.");
@@ -3516,6 +3642,7 @@ public class MainActivity extends Activity {
         zipMode = true;
         zipFile = file;
         zipPrefix = "";
+        zipLoading = true;
         zipAll = new ArrayList<>();
         shownZip = new ArrayList<>();
         selected.clear();
@@ -3561,7 +3688,7 @@ public class MainActivity extends Activity {
             final String errorF = error;
             List<ZipItem> shown = error == null
                     ? computeZipShown(entries, "", "") : new ArrayList<>();
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != zipGen || !zipMode) return;
                 loadingBar.setVisibility(View.GONE);
                 if (errorF != null) {
@@ -3569,17 +3696,22 @@ public class MainActivity extends Activity {
                     showMessage("No se pudo abrir el ZIP", errorF);
                     return;
                 }
+                zipLoading = false;
                 zipAll = entries;
                 shownZip = shown;
                 refreshHeader();
                 adapter.notifyDataSetChanged();
                 updateEmpty();
+                if (!filter.isEmpty()) refreshZipShown(); // se escribió mientras cargaba
             });
         }).start();
     }
 
     private void exitZip() {
         boolean wasFromRoot = zipFromRoot;
+        zipGen++;
+        zipLoading = false;
+        loadingBar.setVisibility(View.GONE);
         zipMode = false;
         zipFile = null;
         zipPrefix = "";
@@ -3618,13 +3750,14 @@ public class MainActivity extends Activity {
     }
 
     private void refreshZipShown() {
+        if (zipLoading) return; // al terminar de cargar se aplica el filtro
         final List<ZipItem> snapshot = zipAll;
         final String prefix = zipPrefix;
         final String activeFilter = filter;
         final int gen = ++zipGen;
         new Thread(() -> {
             List<ZipItem> shown = computeZipShown(snapshot, prefix, activeFilter);
-            main.post(() -> {
+            postUi(() -> {
                 if (gen != zipGen || !zipMode) return;
                 shownZip = shown;
                 adapter.notifyDataSetChanged();
@@ -3744,7 +3877,7 @@ public class MainActivity extends Activity {
         List<SheetAction> actions = new ArrayList<>();
         actions.add(new SheetAction(
                 item.dir ? "Extraer esta carpeta" : "Extraer este archivo",
-                zipFromRoot ? "Se guardará en Descargas/LogitFiles"
+                extractsToDownloads() ? "Se guardará en Descargas/LogitFiles"
                         : "Se guardará junto al ZIP",
                 () -> askExtractEntry(item)));
         actions.add(new SheetAction("Propiedades", null, () -> {
@@ -3778,15 +3911,23 @@ public class MainActivity extends Activity {
                         + " sin comprimir");
     }
 
+    /**
+     * Un ZIP recibido de otra app o abierto con root está en una caché que el
+     * usuario no puede ver: lo que se extraiga va a Descargas/LogitFiles.
+     */
+    private boolean extractsToDownloads() {
+        return zipFromRoot || !isUnderStorage(zipFile);
+    }
+
     private void showExtractOptions() {
         if (zipFile == null) return;
-        File parent = zipFromRoot ? downloadLogitFilesDir() : zipFile.getParentFile();
-        String hereLabel = zipFromRoot ? "Extraer en Descargas/LogitFiles" : "Extraer aquí";
-        String stem = stripExtension(zipFile.getName());
+        File parent = extractsToDownloads() ? downloadLogitFilesDir() : zipFile.getParentFile();
+        String hereLabel = extractsToDownloads() ? "Extraer en Descargas/LogitFiles" : "Extraer aquí";
+        String stem = FileOps.stripExtension(zipFile.getName());
         List<SheetAction> actions = new ArrayList<>();
         actions.add(new SheetAction("Extraer en carpeta «" + stem + "»",
                 "En una carpeta nueva", () -> {
-                    File dest = uniqueFile(new File(parent, stem));
+                    File dest = FileOps.uniqueFile(new File(parent, stem));
                     runExtract(zipFile, dest, 0, null);
                 }));
         actions.add(new SheetAction(hereLabel,
@@ -3809,7 +3950,7 @@ public class MainActivity extends Activity {
     }
 
     private void askExtractEntry(ZipItem item) {
-        File parent = zipFromRoot ? downloadLogitFilesDir() : zipFile.getParentFile();
+        File parent = extractsToDownloads() ? downloadLogitFilesDir() : zipFile.getParentFile();
         File target = new File(parent, item.name);
         if (!target.exists()) {
             runExtract(zipFile, parent, 0, item.path);
@@ -3842,8 +3983,7 @@ public class MainActivity extends Activity {
                 result = "ERROR|Error interno al extraer.";
             }
             final String r = result;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 explorerDirty = true;
                 String[] parts = r == null ? new String[0] : r.split("\\|", -1);
                 if (parts.length >= 4 && parts[0].equals("OK")) {
@@ -3853,7 +3993,12 @@ public class MainActivity extends Activity {
                         msg += "\nSaltados: " + parts[3]
                                 + " (ya existían o ruta no segura)";
                     }
-                    showMessage("Listo", msg);
+                    long failed = parts.length >= 5 ? parseLong(parts[4]) : 0;
+                    if (failed > 0) {
+                        msg += "\nCon error: " + failed + " (dañados, con "
+                                + "contraseña o en un formato no compatible)";
+                    }
+                    showMessage(failed > 0 ? "Extracción incompleta" : "Listo", msg);
                 } else {
                     String error = parts.length >= 2 ? parts[1] : "No se pudo extraer.";
                     if (error.startsWith("Cancelado")) toast("Extracción cancelada");
@@ -3865,13 +4010,20 @@ public class MainActivity extends Activity {
 
     // ---------- Comprimir (Rust) ----------
     private void askCompress() {
-        askCompressFor(selectedFiles(), rootMode);
+        if (!rootMode) {
+            askCompressFor(selectedFiles(), false);
+            return;
+        }
+        // En SAF las claves de selección no son rutas: se usan las entradas.
+        List<File> files = new ArrayList<>();
+        for (Entry e : selectedEntries()) files.add(e.file);
+        askCompressFor(files, true);
     }
 
     private void askCompressFor(List<File> files, boolean fromRoot) {
         if (files.isEmpty()) return;
         String suggested = files.size() == 1
-                ? stripExtension(files.get(0).getName()) : "archivo";
+                ? FileOps.stripExtension(files.get(0).getName()) : "archivo";
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(10), dp(20), dp(4));
@@ -3925,9 +4077,9 @@ public class MainActivity extends Activity {
                                 .setNeutralButton("Guardar con otro nombre",
                                         (d2, w2) -> {
                                             if (fromRoot) {
-                                                runCompressRoot(files, uniqueFile(dest), level);
+                                                runCompressRoot(files, FileOps.uniqueFile(dest), level);
                                             } else {
-                                                runCompress(files, uniqueFile(dest), level);
+                                                runCompress(files, FileOps.uniqueFile(dest), level);
                                             }
                                         })
                                 .setNegativeButton("Cancelar", null)
@@ -3957,8 +4109,7 @@ public class MainActivity extends Activity {
                 result = "ERROR|Error interno al comprimir.";
             }
             final String r = result;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 String[] parts = r == null ? new String[0] : r.split("\\|", -1);
                 if (parts.length >= 4 && parts[0].equals("OK")) {
                     clearSelection();
@@ -3995,17 +4146,13 @@ public class MainActivity extends Activity {
             if (new File(current, f.getName()).exists()) conflict = true;
         }
         if (!conflict) {
-            runPaste(2);
+            runPaste(FileOps.SKIP);
             return;
         }
-        List<SheetAction> actions = new ArrayList<>();
-        actions.add(new SheetAction("Saltar los que ya existan", null, () -> runPaste(0)));
-        actions.add(new SheetAction("Renombrar los nuevos", null, () -> runPaste(1)));
-        actions.add(new SheetAction("Sobrescribir", null, () -> runPaste(2)));
-        showSheet("Ya existen elementos con ese nombre", actions);
+        showConflictSheet(this::runPaste);
     }
 
-    /** policy: 0 saltar, 1 renombrar, 2 sobrescribir */
+    /** policy: FileOps.SKIP, RENAME u OVERWRITE */
     private void runPaste(int policy) {
         List<File> sources = new ArrayList<>(clipboard);
         boolean cut = clipboardCut;
@@ -4019,55 +4166,14 @@ public class MainActivity extends Activity {
             for (File src : sources) {
                 if (cancel.get()) break;
                 progress.update(0, 0, src.getName());
-                pasteOne(src, destDir, policy, cut, cancel, counts);
+                counts[FileOps.paste(src, destDir, policy, cut, cancel).ordinal()]++;
             }
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 if (cut && counts[2] == 0 && !cancel.get()) clipboard = null;
                 loadCurrent();
-                String msg = counts[0] + (cut ? " movidos" : " copiados");
-                if (counts[1] > 0) msg += " · " + counts[1] + " saltados";
-                if (counts[2] > 0) msg += " · " + counts[2] + " con error";
-                if (cancel.get()) msg += " · cancelado";
-                toast(msg);
+                toast(pasteSummary(counts, cut, cancel.get()));
             });
         }).start();
-    }
-
-    private void pasteOne(File src, File destDir, int policy, boolean cut,
-                          AtomicBoolean cancel, int[] counts) {
-        try {
-            File dest = new File(destDir, src.getName());
-            String srcCanon = src.getCanonicalPath();
-            String destCanon = dest.getCanonicalPath();
-            if (srcCanon.equals(destCanon)) {
-                counts[1]++;
-                return;
-            }
-            if (src.isDirectory() && destCanon.startsWith(srcCanon + File.separator)) {
-                counts[2]++;
-                return;
-            }
-            if (dest.exists()) {
-                if (policy == 0) {
-                    counts[1]++;
-                    return;
-                } else if (policy == 1) {
-                    dest = uniqueFile(dest);
-                } else {
-                    deleteRecursive(dest, cancel);
-                }
-            }
-            if (cut && src.renameTo(dest)) {
-                counts[0]++;
-                return;
-            }
-            copyRecursive(src, dest, cancel);
-            if (cut) deleteRecursive(src, cancel);
-            counts[0]++;
-        } catch (IOException e) {
-            counts[2]++;
-        }
     }
 
     private void askDelete() {
@@ -4094,13 +4200,12 @@ public class MainActivity extends Activity {
             for (File f : files) {
                 if (cancel.get()) break;
                 progress.update(0, 0, f.getName());
-                if (deleteRecursive(f, cancel)) ok++;
+                if (FileOps.deleteRecursive(f, cancel)) ok++;
                 else errors++;
             }
             final int okF = ok;
             final int errF = errors;
-            main.post(() -> {
-                progress.dismiss();
+            progress.finish(() -> {
                 clearSelection();
                 loadCurrent();
                 toast(okF + " borrados" + (errF > 0 ? " · " + errF + " con error" : ""));
@@ -4109,44 +4214,6 @@ public class MainActivity extends Activity {
     }
 
     // ---------- Utilidades ----------
-    private void copyRecursive(File src, File dest, AtomicBoolean cancel) throws IOException {
-        if (cancel.get()) throw new IOException("Cancelado");
-        if (src.isDirectory()) {
-            if (!dest.exists() && !dest.mkdirs()) throw new IOException("No se pudo crear carpeta");
-            File[] children = src.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    copyRecursive(child, new File(dest, child.getName()), cancel);
-                }
-            }
-        } else {
-            byte[] buf = new byte[512 * 1024];
-            try (InputStream in = new FileInputStream(src);
-                 OutputStream out = new FileOutputStream(dest)) {
-                int read;
-                while ((read = in.read(buf)) > 0) {
-                    if (cancel.get()) throw new IOException("Cancelado");
-                    out.write(buf, 0, read);
-                }
-            }
-        }
-    }
-
-    private boolean deleteRecursive(File f, AtomicBoolean cancel) {
-        if (cancel.get()) return false;
-        boolean ok = true;
-        if (f.isDirectory()) {
-            File[] children = f.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    if (!deleteRecursive(child, cancel)) ok = false;
-                }
-            }
-        }
-        if (f.exists() && !f.delete()) ok = false;
-        return ok;
-    }
-
     private long[] folderStats(File dir) {
         long[] stats = new long[3];
         File[] children = dir.listFiles();
@@ -4164,23 +4231,6 @@ public class MainActivity extends Activity {
             }
         }
         return stats;
-    }
-
-    private File uniqueFile(File file) {
-        if (!file.exists()) return file;
-        String name = file.getName();
-        String stem = stripExtension(name);
-        String ext = name.length() > stem.length() ? name.substring(stem.length()) : "";
-        for (int i = 2; i < 10000; i++) {
-            File cand = new File(file.getParentFile(), stem + " (" + i + ")" + ext);
-            if (!cand.exists()) return cand;
-        }
-        return file;
-    }
-
-    private String stripExtension(String name) {
-        int dot = name.lastIndexOf('.');
-        return dot > 0 ? name.substring(0, dot) : name;
     }
 
     private String extensionOf(String name) {
@@ -4236,10 +4286,17 @@ public class MainActivity extends Activity {
         private final ProgressBar bar;
         private final TextView status;
         private final boolean determinate;
+        private final Runnable onCancel;
         private long lastUpdate = 0;
+        private boolean cancelling = false;
+        /** Ampara la operación con OpService mientras dure. */
+        boolean keepAlive = true;
+        /** Cierra al cancelar, sin esperar a que el trabajo termine. */
+        boolean closeOnCancel = false;
 
         OpDialog(String title, boolean determinate, Runnable onCancel) {
             this.determinate = determinate;
+            this.onCancel = onCancel;
             LinearLayout box = new LinearLayout(MainActivity.this);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(dp(20), dp(14), dp(20), dp(6));
@@ -4255,20 +4312,46 @@ public class MainActivity extends Activity {
                     .setTitle(title)
                     .setView(box)
                     .setCancelable(false)
-                    .setNegativeButton("Cancelar", (d, w) -> onCancel.run())
+                    .setNegativeButton("Cancelar", null)
                     .create();
         }
 
-        void show() { dialog.show(); }
+        void show() {
+            activeOps.add(this);
+            if (keepAlive) OpService.begin(getApplicationContext());
+            dialog.show();
+            // Sigue abierto hasta que el trabajo pare de verdad.
+            Button button = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            button.setOnClickListener(v -> {
+                cancelling = true;
+                button.setEnabled(false);
+                status.setText("Cancelando…");
+                onCancel.run();
+                if (closeOnCancel) dismiss();
+            });
+        }
 
-        void dismiss() { if (dialog.isShowing()) dialog.dismiss(); }
+        void dismiss() {
+            activeOps.remove(this);
+            if (dialog.isShowing()) dialog.dismiss();
+        }
+
+        /** Fin del trabajo: `result` solo corre si la pantalla sigue viva. */
+        void finish(Runnable result) {
+            main.post(() -> {
+                if (keepAlive) OpService.end(getApplicationContext());
+                if (isDestroyed()) return;
+                dismiss();
+                result.run();
+            });
+        }
 
         void update(long done, long total, String name) {
             long now = System.currentTimeMillis();
             if (now - lastUpdate < 120 && done < total) return;
             lastUpdate = now;
-            main.post(() -> {
-                if (!dialog.isShowing()) return;
+            postUi(() -> {
+                if (!dialog.isShowing() || cancelling) return;
                 if (determinate && total > 0) {
                     int pct = (int) Math.min(100, done * 100 / total);
                     bar.setProgress((int) (done * 1000 / total));

@@ -58,9 +58,10 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 cp "$OUT/dex/classes.dex" "$OUT/"
 cp "$ROOT/rust/$SO" "$OUT/lib/arm64-v8a/"
 cd "$OUT" && zip -q unsigned.apk classes.dex && zip -q -0 -r unsigned.apk lib
-$BT/zipalign -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+# -P 16: librerías nativas alineadas a 16 KB
+$BT/zipalign -f -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 $BT/apksigner sign --ks "$ROOT/signing/logitfiles.keystore" \
-  --ks-pass pass:$LOGITFILES_STOREPASS --key-pass pass:$LOGITFILES_STOREPASS \
+  --ks-pass env:LOGITFILES_STOREPASS --key-pass env:LOGITFILES_STOREPASS \
   --ks-key-alias logitfiles \
   --min-sdk-version 29 --v1-signing-enabled true \
   --v2-signing-enabled true --v3-signing-enabled true \

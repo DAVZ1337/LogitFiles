@@ -2,7 +2,7 @@
 
 Explorador de archivos Android oscuro, ligero y muy rápido, con núcleo en
 Rust para comprimir, listar y extraer ZIP en streaming (sin cargar archivos
-enteros en RAM; abrir un ZIP lee solo su directorio central).
+enteros en RAM; abrir un ZIP lee solo su índice y sus cabeceras).
 
 **Descarga:** el APK de la última versión está en
 [Releases](../../releases), abajo del todo, listo para instalar.
@@ -42,7 +42,8 @@ bash build-apk.sh
 ```
 
 La clave de firma no se publica: cada quien firma con la suya.
-Tests del núcleo: `cd rust && cargo test`.
+Tests del núcleo: `cd rust && cargo test`. Los de copiar, mover y borrar se
+ejecutan en el PC, sin Android: instrucciones en `FileOpsTest.java`.
 
 ## Atribuciones
 

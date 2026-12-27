@@ -11,6 +11,11 @@
         android:maxSdkVersion="29" />
     <!-- Para poder abrir/instalar un .apk desde el explorador -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Copias y ZIP largos con la app en segundo plano -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Shizuku (identidad shell sin root) para ver Android/data y Android/obb.
          Solo se pide cuando el usuario toca esas carpetas, nunca al arrancar. -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
@@ -35,7 +40,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -127,6 +132,10 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".OpService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Solo lectura y no exportado: otras apps solo acceden al archivo
              concreto que el usuario abre, con permiso temporal. -->
         <!-- Recibe el binder de Shizuku; authorities = applicationId.shizuku -->

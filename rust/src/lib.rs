@@ -4,11 +4,13 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::result::ZipError;
+use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -26,7 +28,10 @@ fn cancelled() -> bool {
 pub struct Stats {
     pub files: u64,
     pub bytes: u64,
+    /// Omitidos a propósito: ya existían, enlaces, sin permiso o ruta no segura.
     pub skipped: u64,
+    /// No se pudieron extraer: dañados, con contraseña o método no compatible.
+    pub failed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +42,131 @@ pub enum Overwrite {
 }
 
 const BUF: usize = 512 * 1024;
+/// Búfer del lector de ZIP: cada salto entre cabeceras lo rellena entero, así
+/// que uno grande multiplicaría la lectura en ZIP con muchas entradas.
+const ZIP_READ_BUF: usize = 16 * 1024;
+
+/// Temporal único dentro de `dir` (mismo volumen, para poder renombrar).
+fn temp_path(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        ".logitfiles-tmp-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn is_disk_full(e: &std::io::Error) -> bool {
+    // ENOSPC en Linux/Android; ERROR_DISK_FULL en Windows (pruebas).
+    e.raw_os_error() == Some(if cfg!(windows) { 112 } else { 28 })
+}
+
+// ---------- Fechas: el ZIP guarda hora local sin zona ----------
+#[cfg(unix)]
+mod local_time {
+    use std::ffi::{c_char, c_int, c_long};
+
+    #[repr(C)]
+    pub struct Tm {
+        pub sec: c_int,
+        pub min: c_int,
+        pub hour: c_int,
+        pub mday: c_int,
+        pub mon: c_int,
+        pub year: c_int,
+        pub wday: c_int,
+        pub yday: c_int,
+        pub isdst: c_int,
+        pub gmtoff: c_long,
+        pub zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const c_long, out: *mut Tm) -> *mut Tm;
+        fn mktime(tm: *mut Tm) -> c_long;
+    }
+    fn empty() -> Tm {
+        Tm { sec: 0, min: 0, hour: 0, mday: 1, mon: 0, year: 70, wday: 0, yday: 0,
+             isdst: -1, gmtoff: 0, zone: std::ptr::null() }
+    }
+    /// (año, mes, día, hora, minuto, segundo) en hora local.
+    pub fn from_epoch(secs: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+        let time = secs as c_long;
+        let mut tm = empty();
+        // SAFETY: ambos punteros son válidos durante la llamada.
+        if unsafe { localtime_r(&time, &mut tm) }.is_null() {
+            return None;
+        }
+        Some((tm.year + 1900, tm.mon as u32 + 1, tm.mday as u32,
+              tm.hour as u32, tm.min as u32, tm.sec as u32))
+    }
+    pub fn to_epoch(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
+        let mut tm = empty();
+        tm.year = y - 1900;
+        tm.mon = mo as c_int - 1;
+        tm.mday = d as c_int;
+        tm.hour = h as c_int;
+        tm.min = mi as c_int;
+        tm.sec = s as c_int;
+        // SAFETY: el puntero es válido durante la llamada.
+        unsafe { mktime(&mut tm) as i64 }
+    }
+}
+
+/// Fuera de Unix (solo pruebas en el PC) se usa UTC.
+#[cfg(not(unix))]
+mod local_time {
+    pub fn from_epoch(secs: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+        let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400) as u32);
+        let z = days + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+        let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+        Some((y as i32, m, d, rem / 3600, rem / 60 % 60, rem % 60))
+    }
+    pub fn to_epoch(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
+        let y = y as i64 - if mo <= 2 { 1 } else { 0 };
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let mp = (mo as i64 + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        (era * 146097 + doe - 719468) * 86400 + h as i64 * 3600 + mi as i64 * 60 + s as i64
+    }
+}
+
+fn zip_time(modified: Option<SystemTime>) -> DateTime {
+    modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| local_time::from_epoch(d.as_secs() as i64))
+        .and_then(|(y, mo, d, h, mi, s)| {
+            DateTime::from_date_and_time(
+                u16::try_from(y).ok()?, mo as u8, d as u8, h as u8, mi as u8, s.min(59) as u8,
+            )
+            .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// None si el ZIP no trae fecha útil (1980-01-01 es «sin fecha»).
+fn system_time(t: DateTime) -> Option<SystemTime> {
+    if t.year() <= 1980 && t.month() <= 1 && t.day() <= 1 {
+        return None;
+    }
+    let secs = local_time::to_epoch(
+        t.year() as i32, t.month() as u32, t.day() as u32,
+        t.hour() as u32, t.minute() as u32, t.second() as u32,
+    );
+    u64::try_from(secs).ok().map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
 
 /// Extensiones ya comprimidas: guardarlas sin recomprimir es mucho más rápido.
 fn already_compressed(name: &str) -> bool {
@@ -53,26 +183,40 @@ struct Entry {
     arc: String,
     size: u64,
     is_dir: bool,
+    modified: Option<SystemTime>,
 }
 
+/// Junta lo que hay que comprimir. Lo que no se puede leer se cuenta como
+/// saltado: una carpeta sin permiso no debe tirar abajo todo el ZIP.
 fn collect(
     path: &Path,
     arc: String,
     output_abs: &Path,
     out: &mut Vec<Entry>,
     skipped: &mut u64,
-) -> Result<(), String> {
-    let md = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("No se pudo leer «{}»: {e}", path.display()))?;
+) {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(_) => {
+            *skipped += 1;
+            return;
+        }
+    };
     if md.file_type().is_symlink() {
         *skipped += 1;
-        return Ok(());
+        return;
     }
+    let modified = md.modified().ok();
     if md.is_dir() {
-        out.push(Entry { path: path.to_path_buf(), arc: arc.clone(), size: 0, is_dir: true });
+        let rd = match std::fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(_) => {
+                *skipped += 1;
+                return;
+            }
+        };
+        out.push(Entry { path: path.to_path_buf(), arc: arc.clone(), size: 0, is_dir: true, modified });
         let mut children: Vec<PathBuf> = Vec::new();
-        let rd = std::fs::read_dir(path)
-            .map_err(|e| format!("No se pudo abrir la carpeta «{}»: {e}", path.display()))?;
         for c in rd {
             match c {
                 Ok(c) => children.push(c.path()),
@@ -94,15 +238,12 @@ fn collect(
                     continue;
                 }
             }
-            collect(&child, format!("{arc}/{name}"), output_abs, out, skipped)?;
+            collect(&child, format!("{arc}/{name}"), output_abs, out, skipped);
         }
-        Ok(())
     } else if md.is_file() {
-        out.push(Entry { path: path.to_path_buf(), arc, size: md.len(), is_dir: false });
-        Ok(())
+        out.push(Entry { path: path.to_path_buf(), arc, size: md.len(), is_dir: false, modified });
     } else {
         *skipped += 1;
-        Ok(())
     }
 }
 
@@ -142,12 +283,15 @@ pub fn compress(
             arc = format!("{base} ({n})");
             n += 1;
         }
-        collect(input, arc, &output_abs, &mut entries, &mut skipped)?;
+        collect(input, arc, &output_abs, &mut entries, &mut skipped);
+    }
+    if entries.is_empty() {
+        return Err("No había nada que se pudiera leer (enlaces o sin permiso).".into());
     }
     let total: u64 = entries.iter().map(|e| e.size).sum();
     let level = level.clamp(1, 9);
 
-    let tmp = parent.join(format!(".logitfiles-tmp-{}.zip", std::process::id()));
+    let tmp = temp_path(parent);
     let result = (|| -> Result<Stats, String> {
         let file = File::create(&tmp)
             .map_err(|e| format!("No se pudo crear el ZIP: {e}"))?;
@@ -162,11 +306,20 @@ pub fn compress(
             if entry.is_dir {
                 let opts = SimpleFileOptions::default()
                     .compression_method(CompressionMethod::Stored)
+                    .last_modified_time(zip_time(entry.modified))
                     .unix_permissions(0o755);
                 zip.add_directory(format!("{}/", entry.arc), opts)
                     .map_err(|e| format!("Error al crear el ZIP: {e}"))?;
                 continue;
             }
+            // Se abre antes de crear la entrada: si no se puede leer, se salta.
+            let mut f = match File::open(&entry.path) {
+                Ok(f) => f,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
             let method = if already_compressed(&entry.arc) {
                 CompressionMethod::Stored
             } else {
@@ -176,11 +329,10 @@ pub fn compress(
                 .compression_method(method)
                 .compression_level(Some(level))
                 .large_file(true)
+                .last_modified_time(zip_time(entry.modified))
                 .unix_permissions(0o644);
             zip.start_file(&entry.arc, opts)
                 .map_err(|e| format!("Error al crear el ZIP: {e}"))?;
-            let mut f = File::open(&entry.path)
-                .map_err(|e| format!("No se pudo abrir «{}»: {e}", entry.arc))?;
             progress(done, total, &entry.arc);
             loop {
                 if cancelled() {
@@ -199,6 +351,9 @@ pub fn compress(
             }
             files += 1;
         }
+        if files == 0 && skipped > 0 {
+            return Err("No había archivos que se pudieran leer (enlaces o sin permiso).".into());
+        }
         let mut inner = zip
             .finish()
             .map_err(|e| format!("Error al cerrar el ZIP: {e}"))?;
@@ -207,7 +362,7 @@ pub fn compress(
         std::fs::rename(&tmp, output)
             .map_err(|e| format!("No se pudo guardar el ZIP en su sitio: {e}"))?;
         progress(total, total, "");
-        Ok(Stats { files, bytes: total, skipped })
+        Ok(Stats { files, bytes: done, skipped, failed: 0 })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -272,141 +427,187 @@ fn extract_inner(
         .map_err(|e| format!("Carpeta de destino no válida: {e}"))?;
     let file = File::open(zip_path)
         .map_err(|e| format!("No se pudo abrir el ZIP: {e}"))?;
-    let mut archive = ZipArchive::new(std::io::BufReader::with_capacity(BUF, file))
+    let mut archive = ZipArchive::new(std::io::BufReader::with_capacity(ZIP_READ_BUF, file))
         .map_err(|e| format!("No parece un ZIP válido: {e}"))?;
 
+    // Primera pasada: qué entradas tocan y dónde van.
+    let mut stats = Stats::default();
+    let mut wanted: Vec<(usize, PathBuf)> = Vec::new();
     let mut total = 0u64;
     for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index_raw(i) {
-            let rel = entry.enclosed_name().map(|p| p.to_path_buf());
-            if let Some(rel) = rel {
-                if prefix_output_rel(&rel, prefix).is_some() {
-                    total += entry.size();
-                }
+        let name = archive.name_for_index(i).unwrap_or("").to_string();
+        let rel = match safe_rel(&name) {
+            Some(rel) => rel,
+            None => {
+                stats.skipped += 1; // ruta no segura
+                continue;
             }
+        };
+        if let Some(out_rel) = prefix_output_rel(&rel, prefix) {
+            if let Ok(entry) = archive.by_index_raw(i) {
+                total = total.saturating_add(entry.size());
+            }
+            wanted.push((i, out_rel));
         }
     }
 
-    let mut stats = Stats::default();
+    let mut encrypted = 0u64;
     let mut done = 0u64;
     let mut buf = vec![0u8; BUF];
-    for i in 0..archive.len() {
+    for (i, out_rel) in wanted {
         if cancelled() {
-            return Err("Cancelado. Lo ya extraído se queda donde está.".into());
+            return Err(CANCELLED_EXTRACT.into());
         }
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
-            Err(_) => {
-                stats.skipped += 1;
+            Err(e) => {
+                if matches!(e, ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)) {
+                    encrypted += 1;
+                }
+                stats.failed += 1;
                 continue;
             }
         };
-        // enclosed_name() devuelve None si la ruta escapa del destino.
-        let rel = match entry.enclosed_name() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => {
-                stats.skipped += 1;
-                continue;
-            }
-        };
-        if rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
-            stats.skipped += 1;
-            continue;
-        }
-        let out_rel = match prefix_output_rel(&rel, prefix) {
-            Some(p) => p,
-            None => continue,
-        };
-        let name = rel.to_string_lossy().into_owned();
+        let name = out_rel.to_string_lossy().into_owned();
         let mut out_path = dest_canon.join(&out_rel);
 
         if entry.is_dir() {
             if std::fs::create_dir_all(&out_path).is_err() {
-                stats.skipped += 1;
+                stats.failed += 1;
             }
             continue;
         }
-        if let Some(parent) = out_path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+        let parent = out_path.parent().unwrap_or(&dest_canon).to_path_buf();
+        if std::fs::create_dir_all(&parent).is_err() {
+            stats.failed += 1;
+            continue;
+        }
+        // Un enlace simbólico dentro del destino no debe redirigir fuera.
+        match std::fs::canonicalize(&parent) {
+            Ok(c) if c.starts_with(&dest_canon) => {}
+            _ => {
                 stats.skipped += 1;
                 continue;
             }
-            // Un enlace simbólico dentro del destino no debe redirigir fuera.
-            match std::fs::canonicalize(parent) {
-                Ok(c) if c.starts_with(&dest_canon) => {}
-                _ => {
-                    stats.skipped += 1;
-                    continue;
-                }
-            }
         }
-        let exists = std::fs::symlink_metadata(&out_path).is_ok();
-        if exists {
+        if let Ok(md) = std::fs::symlink_metadata(&out_path) {
             match mode {
                 Overwrite::Skip => {
                     stats.skipped += 1;
-                    done += entry.size();
+                    done = done.saturating_add(entry.size());
                     progress(done, total, &name);
                     continue;
                 }
                 Overwrite::Rename => out_path = unique_path(&out_path),
-                Overwrite::Overwrite => {
-                    // Si es un enlace, se borra el enlace, no se sigue.
-                    if let Ok(md) = std::fs::symlink_metadata(&out_path) {
-                        if md.file_type().is_symlink() || md.is_dir() {
-                            let _ = std::fs::remove_file(&out_path);
-                        }
-                    }
+                Overwrite::Overwrite if md.is_dir() => {
+                    // Un archivo nunca reemplaza a una carpeta entera.
+                    stats.failed += 1;
+                    continue;
                 }
+                Overwrite::Overwrite => {}
             }
         }
         progress(done, total, &name);
-        let mut out = match File::create(&out_path) {
-            Ok(f) => std::io::BufWriter::with_capacity(BUF, f),
-            Err(_) => {
-                stats.skipped += 1;
-                continue;
-            }
-        };
-        let mut written = 0u64;
-        let mut failed = false;
-        loop {
-            if cancelled() {
-                drop(out);
-                return Err("Cancelado. Lo ya extraído se queda donde está.".into());
-            }
-            match entry.read(&mut buf) {
-                Ok(0) => break,
-                Ok(read) => {
-                    if out.write_all(&buf[..read]).is_err() {
-                        failed = true;
-                        break;
+
+        // Se escribe en un temporal y solo se pone en su sitio si salió
+        // entero (CRC incluido): el archivo anterior queda intacto si falla.
+        let tmp = temp_path(&parent);
+        let modified = entry.last_modified().and_then(system_time);
+        match write_entry(&mut entry, &tmp, &mut buf, &mut |n| {
+            done = done.saturating_add(n);
+            progress(done, total, &name);
+        }) {
+            Ok(written) => {
+                if let Some(time) = modified {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+                        let _ = f.set_modified(time);
                     }
-                    written += read as u64;
-                    done += read as u64;
-                    progress(done, total, &name);
                 }
-                Err(_) => {
-                    failed = true;
-                    break;
+                if std::fs::rename(&tmp, &out_path).is_ok() {
+                    stats.files += 1;
+                    stats.bytes += written;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    stats.failed += 1;
+                }
+            }
+            Err(stop) => {
+                let _ = std::fs::remove_file(&tmp);
+                match stop {
+                    Stop::Entry => stats.failed += 1,
+                    Stop::All(message) => return Err(message),
                 }
             }
         }
-        if out.flush().is_err() {
-            failed = true;
-        }
-        drop(out);
-        if failed {
-            stats.skipped += 1;
-        } else {
-            stats.files += 1;
-            stats.bytes += written;
-        }
+    }
+    if stats.files == 0 && encrypted > 0 {
+        return Err("El ZIP está protegido con contraseña y no se puede extraer.".into());
     }
     progress(total, total, "");
     Ok(stats)
 }
 
+const CANCELLED_EXTRACT: &str = "Cancelado. Lo ya extraído se queda donde está.";
+
+enum Stop {
+    /// Falla solo esta entrada.
+    Entry,
+    /// No tiene sentido seguir (cancelado o disco lleno).
+    All(String),
+}
+
+fn write_entry(
+    entry: &mut dyn Read,
+    tmp: &Path,
+    buf: &mut [u8],
+    advance: &mut dyn FnMut(u64),
+) -> Result<u64, Stop> {
+    let write_error = |e: std::io::Error| {
+        if is_disk_full(&e) {
+            Stop::All("No queda espacio libre. Lo ya extraído se queda donde está.".into())
+        } else {
+            Stop::Entry
+        }
+    };
+    let mut out = File::create(tmp).map_err(write_error)?;
+    let mut written = 0u64;
+    loop {
+        if cancelled() {
+            return Err(Stop::All(CANCELLED_EXTRACT.into()));
+        }
+        let read = entry.read(buf).map_err(|_| Stop::Entry)?;
+        if read == 0 {
+            return Ok(written);
+        }
+        out.write_all(&buf[..read]).map_err(write_error)?;
+        written += read as u64;
+        advance(read as u64);
+    }
+}
+
+/// Ruta relativa segura de una entrada, o None si saldría del destino.
+/// Acepta `\` como separador (ZIP hechos en Windows) y quita los `./`.
+fn safe_rel(name: &str) -> Option<PathBuf> {
+    let name = name.replace('\\', "/");
+    if name.starts_with('/') || name.contains('\0') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            // Letra de unidad (C:): en Windows se saldría del destino.
+            _ if cfg!(windows) && part.contains(':') => return None,
+            _ => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() { None } else { Some(out) }
+}
+
+fn slash_path(rel: &Path) -> String {
+    rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
 
 #[derive(Debug, Clone)]
 pub struct ZipEntryInfo {
@@ -416,19 +617,28 @@ pub struct ZipEntryInfo {
     pub is_dir: bool,
 }
 
-/// Lista las entradas leyendo solo el directorio central del ZIP:
+/// Lista las entradas leyendo el directorio central y las cabeceras:
 /// no descomprime nada, por eso abrir un ZIP es casi instantáneo.
 pub fn list_zip(zip_path: &Path) -> Result<Vec<ZipEntryInfo>, String> {
     let file = File::open(zip_path)
         .map_err(|e| format!("No se pudo abrir el ZIP: {e}"))?;
-    let mut archive = ZipArchive::new(std::io::BufReader::with_capacity(BUF, file))
+    let mut archive = ZipArchive::new(std::io::BufReader::with_capacity(ZIP_READ_BUF, file))
         .map_err(|e| format!("No parece un ZIP válido: {e}"))?;
     let mut out = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        // by_index_raw: solo metadatos del directorio central.
+        // by_index_raw: metadatos y cabecera local, sin descomprimir nada.
         if let Ok(entry) = archive.by_index_raw(i) {
+            // Mismo nombre normalizado que usa la extracción.
+            let rel = match safe_rel(entry.name()) {
+                Some(rel) => rel,
+                None => continue,
+            };
+            let mut name = slash_path(&rel);
+            if entry.is_dir() {
+                name.push('/');
+            }
             out.push(ZipEntryInfo {
-                name: entry.name().to_string(),
+                name,
                 size: entry.size(),
                 compressed_size: entry.compressed_size(),
                 is_dir: entry.is_dir(),
@@ -442,11 +652,11 @@ pub fn list_zip(zip_path: &Path) -> Result<Vec<ZipEntryInfo>, String> {
 /// Devuelve la ruta de salida relativa: se conserva el nombre del elemento
 /// elegido y lo que cuelga de él, sin arrastrar sus carpetas padre.
 fn prefix_output_rel(entry_rel: &Path, prefix: &str) -> Option<PathBuf> {
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
+    if prefix.trim_matches('/').is_empty() {
         return Some(entry_rel.to_path_buf());
     }
-    let entry_str = entry_rel.to_string_lossy().replace('\\', "/");
+    let prefix = slash_path(&safe_rel(prefix)?);
+    let entry_str = slash_path(entry_rel);
     if entry_str != prefix && !entry_str.starts_with(&format!("{prefix}/")) {
         return None;
     }
@@ -473,7 +683,7 @@ mod jni_bridge {
 
     fn result_string(env: &mut JNIEnv, r: Result<Stats, String>) -> jstring {
         let text = match r {
-            Ok(s) => format!("OK|{}|{}|{}", s.files, s.bytes, s.skipped),
+            Ok(s) => format!("OK|{}|{}|{}|{}", s.files, s.bytes, s.skipped, s.failed),
             Err(e) => format!("ERROR|{}", e.replace(['|', '\n'], " ")),
         };
         match env.new_string(text) {
@@ -803,6 +1013,86 @@ mod tests {
                                    Overwrite::Overwrite, &mut |_, _, _| {}).unwrap();
         assert_eq!(stats.files, 0);
         assert!(!base.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn conserva_la_fecha() {
+        let base = temp_dir("fecha");
+        let src = base.join("viejo.txt");
+        std::fs::write(&src, "x").unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_modified(time).unwrap();
+        let zip_path = base.join("f.zip");
+        compress(&[src], &zip_path, 1, &mut |_, _, _| {}).unwrap();
+        let dest = base.join("out");
+        extract(&zip_path, &dest, Overwrite::Skip, &mut |_, _, _| {}).unwrap();
+        let got = std::fs::metadata(dest.join("viejo.txt")).unwrap().modified().unwrap();
+        assert_eq!(got, time);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_danado_no_toca_el_archivo_anterior() {
+        let base = temp_dir("danado");
+        let zip_path = base.join("d.zip");
+        {
+            let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("a.txt", opts).unwrap();
+            zip.write_all(b"CONTENIDO").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut raw = std::fs::read(&zip_path).unwrap();
+        let at = raw.windows(9).position(|w| w == b"CONTENIDO").unwrap();
+        raw[at] = b'X'; // el CRC ya no cuadra
+        std::fs::write(&zip_path, raw).unwrap();
+        let dest = base.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.txt"), "original").unwrap();
+        let stats = extract(&zip_path, &dest, Overwrite::Overwrite, &mut |_, _, _| {}).unwrap();
+        assert_eq!((stats.files, stats.failed), (0, 1));
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1); // sin temporales
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rutas_de_windows_y_con_punto() {
+        let base = temp_dir("rutas");
+        let zip_path = base.join("w.zip");
+        {
+            let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("dir\\uno.txt", opts).unwrap();
+            zip.write_all(b"1").unwrap();
+            zip.start_file("./dos.txt", opts).unwrap();
+            zip.write_all(b"2").unwrap();
+            zip.start_file("..\\malo.txt", opts).unwrap();
+            zip.write_all(b"3").unwrap();
+            zip.finish().unwrap();
+        }
+        let names: Vec<String> = list_zip(&zip_path).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["dir/uno.txt", "dos.txt"]);
+        let dest = base.join("out");
+        for name in names {
+            let stats = extract_prefix(&zip_path, &dest, &name, Overwrite::Skip,
+                                       &mut |_, _, _| {}).unwrap();
+            assert_eq!(stats.files, 1);
+        }
+        assert!(dest.join("uno.txt").exists() && dest.join("dos.txt").exists());
+        assert!(!base.join("malo.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn origen_ilegible_se_salta() {
+        let base = temp_dir("ilegible");
+        let ok = base.join("ok.txt");
+        std::fs::write(&ok, "ok").unwrap();
+        let stats = compress(&[base.join("no-existe"), ok], &base.join("s.zip"), 1,
+                             &mut |_, _, _| {}).unwrap();
+        assert_eq!((stats.files, stats.skipped), (1, 1));
         let _ = std::fs::remove_dir_all(&base);
     }
 
