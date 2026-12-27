@@ -32,8 +32,8 @@ Necesita el permiso de acceso a todos los archivos la primera vez.
 ## Compilar
 
 Requiere JDK, Android SDK/NDK y Rust con el target
-`aarch64-linux-android`. Ajusta las rutas de `build-apk.sh` y de
-`rust/.cargo/config.toml` a tu entorno y exporta la contraseña de tu
+`aarch64-linux-android`. Indica las rutas con las variables
+`JAVA_HOME`, `ANDROID_SDK` y `NDK`, y exporta la contraseña de tu
 propia clave de firma:
 
 ```bash

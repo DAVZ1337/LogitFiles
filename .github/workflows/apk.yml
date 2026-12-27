@@ -1,0 +1,67 @@
+name: APK
+# Rama o pull request: compila y prueba con una clave desechable.
+# Etiqueta v*: firma con la clave de los Secrets y publica un prelanzamiento.
+on:
+  push:
+    branches: [main, correcciones]
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar herramientas
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null || true
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "NDK=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+      - name: Pruebas del núcleo ZIP
+        run: cd rust && cargo test --locked
+      - name: Pruebas de archivos y de shell
+        run: |
+          SRC=android/app/src; PKG=java/com/davz1337/logitfiles
+          "$JAVA_HOME/bin/javac" -encoding UTF-8 -d /tmp/pruebas \
+            $SRC/main/$PKG/{FileOps,RootShell,PrivShell}.java $SRC/test/$PKG/*.java
+          "$JAVA_HOME/bin/java" -cp /tmp/pruebas com.davz1337.logitfiles.FileOpsTest
+          "$JAVA_HOME/bin/java" -cp /tmp/pruebas com.davz1337.logitfiles.RootShellTest
+      - name: Clave definitiva (solo etiquetas)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          KEYSTORE: ${{ secrets.LOGITFILES_KEYSTORE_B64 }}
+          STOREPASS: ${{ secrets.LOGITFILES_STOREPASS }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$STOREPASS" ]; then
+            echo "::error::Faltan los Secrets LOGITFILES_KEYSTORE_B64 y LOGITFILES_STOREPASS"; exit 1
+          fi
+          mkdir -p signing
+          echo "$KEYSTORE" | base64 -d > signing/logitfiles.keystore
+      - name: Compilar y firmar
+        env:
+          # Sin etiqueta no hay clave: el script crea una de usar y tirar.
+          LOGITFILES_STOREPASS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.LOGITFILES_STOREPASS || 'desechable-ci' }}
+        run: bash build-apk.sh
+      - name: Comprobar el APK
+        run: |
+          BT="$ANDROID_SDK/build-tools/35.0.0"; APK=build/LogitFiles.apk
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/apksigner" verify --print-certs "$APK"
+          "$BT/aapt2" dump badging "$APK" | head -1
+          unzip -p "$APK" lib/arm64-v8a/liblogitfiles_core.so > /tmp/core.so
+          "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -lW /tmp/core.so | tee /tmp/elf.txt | grep LOAD
+          ! grep LOAD /tmp/elf.txt | grep -v '0x4000$'
+      - name: Publicar prelanzamiento
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/LogitFiles.apk --prerelease --verify-tag \
+            --title "LogitFiles ${GITHUB_REF_NAME#v} (prueba)" --notes-file "releases/$GITHUB_REF_NAME.md"
